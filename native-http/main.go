@@ -77,6 +77,7 @@ type requestSpec struct {
 	Redirect              string         `json:"redirect,omitempty"`
 	ProxyInsecure         bool           `json:"proxyInsecure,omitempty"`
 	GzipMinimum           string         `json:"gzipMinimum,omitempty"`
+	GzipPolicy            string         `json:"gzipPolicy,omitempty"`
 	TCPDialTimeoutMs      string         `json:"tcpDialTimeoutMs,omitempty"`
 	TLSHandshakeTimeoutMs string         `json:"tlsHandshakeTimeoutMs,omitempty"`
 	HTTP2                 bool           `json:"http2,omitempty"`
@@ -484,7 +485,7 @@ func startRequest(ctx context.Context, spec requestSpec) (*responseMeta, io.Read
 
 	headers := normaliseHeaders(spec.Headers)
 	originalBody := bodyBytes
-	compressedBody, compressed, err := maybeCompressRequest(u, spec.Method, headers, bodyBytes, hasBody, spec.GzipMinimum)
+	compressedBody, compressed, err := maybeCompressRequest(u, spec.Method, headers, bodyBytes, hasBody, spec.GzipMinimum, spec.GzipPolicy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -580,30 +581,36 @@ func normaliseHeaders(pairs [][2]string) http.Header {
 	return headers
 }
 
-func maybeCompressRequest(u *url.URL, method string, headers http.Header, body []byte, hasBody bool, gzipMinimum string) ([]byte, bool, error) {
-	if method != "POST" || !hasBody || headers.Get("Content-Encoding") != "" {
+func maybeCompressRequest(u *url.URL, method string, headers http.Header, body []byte, hasBody bool, gzipMinimum, gzipPolicy string) ([]byte, bool, error) {
+	if gzipPolicy == "none" || method != "POST" || !hasBody || headers.Get("Content-Encoding") != "" {
 		return body, false, nil
 	}
-	telemetryLog := u.Path == "/log" && strings.EqualFold(u.Hostname(), "play.googleapis.com")
-	if !telemetryLog && ccpaOperationPath(u.Path) != "/v1internal:streamGenerateContent" {
-		return body, false, nil
-	}
-	minimum := parseGzipMinimum(gzipMinimum)
-	if minimum <= 0 {
-		return body, false, nil
-	}
+	size := len(body)
 	stateMu.Lock()
 	unsupported := gzipUnsupportedHosts[u.Host]
 	stateMu.Unlock()
 	if unsupported {
 		return body, false, nil
 	}
-	size := len(body)
-	if size < minimum || size > 128*1024*1024 {
-		return body, false, nil
+	if gzipPolicy == "clearcut" {
+		if size < 1024 {
+			return body, false, nil
+		}
+	} else {
+		telemetryLog := u.Path == "/log" && strings.EqualFold(u.Hostname(), "play.googleapis.com")
+		if !telemetryLog && ccpaOperationPath(u.Path) != "/v1internal:streamGenerateContent" {
+			return body, false, nil
+		}
+		minimum := parseGzipMinimum(gzipMinimum)
+		if minimum <= 0 || size < minimum || size > 128*1024*1024 {
+			return body, false, nil
+		}
 	}
 	var buffer bytes.Buffer
-	writer := gzip.NewWriter(&buffer)
+	writer, err := gzip.NewWriterLevel(&buffer, gzip.DefaultCompression)
+	if err != nil {
+		return nil, false, err
+	}
 	if _, err := writer.Write(body); err != nil {
 		return nil, false, err
 	}
@@ -611,7 +618,7 @@ func maybeCompressRequest(u *url.URL, method string, headers http.Header, body [
 		return nil, false, err
 	}
 	encoded := buffer.Bytes()
-	if len(encoded) <= size-max(1, size/16) {
+	if gzipPolicy == "clearcut" || len(encoded) <= size-max(1, size/16) {
 		return encoded, true, nil
 	}
 	return body, false, nil

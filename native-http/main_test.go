@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -198,21 +199,35 @@ func TestDecryptPEMLegacyAndUnsupported(t *testing.T) {
 
 func TestTelemetryRequestGzip(t *testing.T) {
 	const logURL = "https://play.googleapis.com/log"
+	const generationURL = "https://example.test/v1internal:streamGenerateContent"
 	batch := bytes.Repeat([]byte{0x0a, 0x02, 0xff, 0x00}, 256)
+	incompressible := make([]byte, 1024)
+	if _, err := rand.NewChaCha8([32]byte{}).Read(incompressible); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name     string
 		rawURL   string
 		body     []byte
 		minimum  string
+		policy   string
 		encoding string
 		wantGzip bool
 	}{
-		{"batch at minimum", logURL, batch, "1024", "", true},
-		{"small upload report", logURL, batch[:145], "1024", "", false},
-		{"other host", "https://example.test/log", batch, "1024", "", false},
-		{"other path", "https://play.googleapis.com/logs", batch, "1024", "", false},
-		{"disabled", logURL, batch, "0", "", false},
-		{"already encoded", logURL, batch, "1024", "br", false},
+		{"clearcut below threshold", logURL, batch[:1023], "1", "clearcut", "", false},
+		{"clearcut at threshold", logURL, batch, "4096", "clearcut", "", true},
+		{"clearcut without savings", logURL, incompressible, "0", "clearcut", "", true},
+		{"clearcut already encoded", logURL, batch, "", "clearcut", "br", false},
+		{"report disables gzip", logURL, batch, "1", "none", "", false},
+		{"generation below minimum", generationURL, batch, "1025", "", "", false},
+		{"generation at minimum", generationURL, batch, "1024", "", "", true},
+		{"generation without savings", generationURL, incompressible, "1024", "", "", false},
+		{"batch at minimum", logURL, batch, "1024", "", "", true},
+		{"small upload report", logURL, batch[:145], "1024", "", "", false},
+		{"other host", "https://example.test/log", batch, "1024", "", "", false},
+		{"other path", "https://play.googleapis.com/logs", batch, "1024", "", "", false},
+		{"disabled", logURL, batch, "0", "", "", false},
+		{"already encoded", logURL, batch, "1024", "", "br", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,7 +239,7 @@ func TestTelemetryRequestGzip(t *testing.T) {
 			if tc.encoding != "" {
 				headers.Set("Content-Encoding", tc.encoding)
 			}
-			got, compressed, err := maybeCompressRequest(u, http.MethodPost, headers, tc.body, true, tc.minimum)
+			got, compressed, err := maybeCompressRequest(u, http.MethodPost, headers, tc.body, true, tc.minimum, tc.policy)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,6 +261,34 @@ func TestTelemetryRequestGzip(t *testing.T) {
 				t.Fatal("request body differs from original payload")
 			}
 		})
+	}
+}
+
+func TestUnsupportedHostDisablesAllRequestGzipPolicies(t *testing.T) {
+	u, err := url.Parse("https://play.googleapis.com/log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateMu.Lock()
+	gzipUnsupportedHosts[u.Host] = true
+	stateMu.Unlock()
+	t.Cleanup(func() {
+		stateMu.Lock()
+		delete(gzipUnsupportedHosts, u.Host)
+		stateMu.Unlock()
+	})
+	body := bytes.Repeat([]byte{0x0a, 0x02, 0xff, 0x00}, 512)
+	for _, policy := range []string{"clearcut", ""} {
+		got, compressed, err := maybeCompressRequest(u, http.MethodPost, http.Header{}, body, true, "1024", policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if compressed {
+			t.Fatalf("policy %q compressed for unsupported host", policy)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("policy %q changed body for unsupported host", policy)
+		}
 	}
 }
 

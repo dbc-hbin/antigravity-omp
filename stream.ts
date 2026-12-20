@@ -5,6 +5,7 @@ import {
   createAssistantMessageEventStream,
   getEnvApiKey,
   isArkSchema,
+  type AssistantMessage,
   type Context,
   type CustomStreamSimpleFn,
   type ImageContent,
@@ -59,11 +60,12 @@ import { mapCellTools } from "./cell-tools";
 import { googleErrorMessage } from "./google-error";
 import { nativeToolView, sessionTools, standaloneCodeMode } from "./native-code-mode";
 import { tokenExpiryMs } from "./native-config-store";
+import { nativeCascadeUuid, withNativeCascadeScope } from "./protocol";
 import { warmNativeControlPlane, writeTrajectoryAcls } from "./native-control";
 import { ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { sendNativeTelemetry } from "./native-telemetry";
 import { createNativeTelemetryContext } from "./native-telemetry-context";
-import { accountProfileKey, NATIVE_EMPTY_SESSION_ID, outboundWireUuid } from "./native-wire-identity";
+import { accountProfileKey, NATIVE_EMPTY_SESSION_ID, signatureReplayOwner } from "./native-wire-identity";
 import { agyIdentityBlock } from "./prompts/agy-identity";
 import { StreamingFunctionCalls, type StreamingCall } from "./streaming-function-calls";
 import { antigravityFetch, getAntigravityTransportSignal } from "./transport";
@@ -125,6 +127,15 @@ function toolParameters(tool: Tool) {
 
 const sessionStateKey = "google-antigravity-session-state";
 const defaultTimeoutMs = 5 * 60_000;
+const replayOwnerPayloadType = "antigravityReplayOwner";
+
+function replayOwnerOf(message: AssistantMessage): string | undefined {
+  const payload = message.providerPayload;
+  if (!payload || typeof payload !== "object" || (payload as { type?: unknown }).type !== replayOwnerPayloadType)
+    return undefined;
+  const owner = (payload as { owner?: unknown }).owner;
+  return typeof owner === "string" ? owner : undefined;
+}
 const firstEventTimeoutError = "Cloud Code Assist stream timed out while waiting for the first event";
 const idleTimeoutError = "Cloud Code Assist stream stalled while waiting for the next event";
 
@@ -429,6 +440,19 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         throw new AIError.OAuthError("OAuth token expired before request; refresh the credential and retry.", {
           kind: "token-refresh", provider: model.provider,
         });
+      // A credential refresh can keep the same account; a retry can select a sibling.
+      const accountId = credentials.data.accountId || options?.oauthIdentity?.accountId;
+      const profileKey = accountProfileKey({
+        accountId,
+        email: credentials.data.email,
+        credentialId: options?.credentialId,
+        token,
+      });
+      const replayOwner = signatureReplayOwner(profileKey, options?.credentialId, token, project);
+      responseMessage.providerPayload = {
+        type: replayOwnerPayloadType,
+        owner: replayOwner,
+      } as unknown as NonNullable<typeof responseMessage.providerPayload>;
       const authorization = `Bearer ${token}`;
       const account = { token, projectId: project, expiresAt: expiry };
       await ensureNativeRoster(account, model.baseUrl, signal, fetch);
@@ -512,12 +536,17 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         }
         previousWasTool = false;
         if (message.role === "assistant") {
+          // Signatures and reasoning are bound to the opaque provider replay
+          // owner. Untagged legacy history is foreign rather than trusted.
+          const foreignCredential = replayOwnerOf(message) !== replayOwner;
           let messageSignature: string | undefined;
-          for (const block of message.content) {
-            if (block.type === "thinking") messageSignature ||= signature(block.thinkingSignature);
-          }
-          for (const block of message.content) {
-            if (block.type === "text") messageSignature ||= signature(block.textSignature);
+          if (!foreignCredential) {
+            for (const block of message.content) {
+              if (block.type === "thinking") messageSignature ||= signature(block.thinkingSignature);
+            }
+            for (const block of message.content) {
+              if (block.type === "text") messageSignature ||= signature(block.textSignature);
+            }
           }
           const thinking = message.content
             .filter((block) => block.type === "thinking")
@@ -527,14 +556,14 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
             .filter((block) => block.type === "text")
             .map((block) => block.text)
             .join("");
-          if (thinking.trim() && (messageSignature || details.supportsThoughtCirculation))
+          if (!foreignCredential && thinking.trim() && (messageSignature || details.supportsThoughtCirculation))
             parts.push({ text: thinking, thought: true });
           if (text.trim()) parts.push({ text });
           for (const block of message.content) {
             if (block.type === "toolCall") {
               const name = routes.wireName(block.name);
               callNames.set(block.id, name);
-              const thoughtSignature = signature(block.thoughtSignature);
+              const thoughtSignature = foreignCredential ? undefined : signature(block.thoughtSignature);
               parts.push({
                 functionCall: {
                   ...(block.id ? { id: block.id } : {}),
@@ -573,14 +602,6 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         if (parts.length)
           contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
       }
-      // A credential refresh can keep the same account; a retry can select a sibling.
-      const accountId = credentials.data.accountId || options?.oauthIdentity?.accountId;
-      const profileKey = accountProfileKey({
-        accountId,
-        email: credentials.data.email,
-        credentialId: options?.credentialId,
-        token,
-      });
       const session = requestState(options?.providerSessionState, JSON.stringify([project, profileKey]));
       const { agentId, trajectoryId, lastExecutionId } = session;
       const step = session.stepIndex = Math.max(context.messages.length, session.stepIndex + 1);
@@ -654,8 +675,11 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         requestType: "agent",
         request,
       }, "typed");
+      const hooked = options?.onPayload
+        ? await withNativeCascadeScope(profileKey, () => options.onPayload!(native, model))
+        : native;
       let payload = nativeSystemInstruction(
-        (await options?.onPayload?.(native, model)) ?? native,
+        hooked ?? native,
         routes.skillAliases,
         model.provider === "google-antigravity" ? routes : undefined,
       );
@@ -673,14 +697,16 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
       }
       // Snapshot the hook's wire fields before any asynchronous work. Direct
       // stream callers may not install the extension's session-label hook.
-      const finalEnvelope = wireIdentity.safeParse(payload).data;
-      const labels = finalEnvelope?.request.labels;
+      let finalEnvelope = wireIdentity.safeParse(payload).data;
+      let labels = finalEnvelope?.request.labels;
       const parent = options?.parentSessionId;
       if (parent && labels?.root_cascade_id === parent && payload && typeof payload === "object" &&
         "request" in payload && payload.request && typeof payload.request === "object") {
         payload = { ...payload, request: {
-          ...payload.request, labels: { ...labels, root_cascade_id: outboundWireUuid(parent) },
+          ...payload.request, labels: { ...labels, root_cascade_id: nativeCascadeUuid(parent, profileKey) },
         } };
+        finalEnvelope = wireIdentity.safeParse(payload).data ?? finalEnvelope;
+        labels = finalEnvelope?.request.labels ?? labels;
       }
       const body = JSON.stringify(payload);
       signal.throwIfAborted();
@@ -859,16 +885,25 @@ export const streamAntigravity: CustomStreamSimpleFn = (model, context, options)
         const firstTokenMs = firstTokenTime === undefined ? undefined : Math.max(0, Math.round(firstTokenTime - startTime));
         const finalModel = finalEnvelope?.model || wireModelId;
         const cascadeId = labels?.cascade_id || agentId;
+        const usage = responseMessage.usage;
         const telemetry = createNativeTelemetryContext({
           accountKey: profileKey,
+          projectId: project,
           cascadeId,
           trajectoryId: aclId,
+          ...(labels?.root_cascade_id ? { rootConversationId: labels.root_cascade_id } : {}),
           requestId: finalEnvelope?.requestId || native.requestId,
           ...(responseId ? { responseId } : {}),
           sessionId: finalEnvelope?.request.sessionId ?? NATIVE_EMPTY_SESSION_ID,
           model: finalModel,
           modelName: labels?.model_name || (finalModel === wireModelId ? accountModel.name : finalModel),
           modelEnum: labels?.model_enum || (finalModel === wireModelId ? details.model : finalModel),
+          inputTokens: usage.input,
+          outputTokens: usage.output,
+          cacheReadTokens: usage.cacheRead,
+          cacheWriteTokens: usage.cacheWrite,
+          ...(usage.reasoningTokens === undefined ? {} : { thinkingTokens: usage.reasoningTokens }),
+          stopReason: responseMessage.stopReason,
           startedAt: requestStartedAt,
           ...(firstTokenMs === undefined ? {} : { firstTokenAt: requestStartedAt + firstTokenMs, firstTokenMs }),
           endedAt,

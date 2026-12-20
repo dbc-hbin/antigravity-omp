@@ -1,8 +1,21 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { z } from "zod";
 import { NATIVE_EMPTY_SESSION_ID, outboundWireUuid } from "./native-wire-identity";
 import { envelope } from "./wire";
+
+const cascadeScope = new AsyncLocalStorage<string>();
+
+/** Run a provider payload hook under the selected account's wire-identity scope. */
+export function withNativeCascadeScope<T>(scope: string, fn: () => T): T {
+  return cascadeScope.run(scope, fn);
+}
+
+/** Map a host identifier to a wire cascade without sharing it across account profiles. */
+export function nativeCascadeUuid(rawId: string, accountScope?: string): string {
+  return outboundWireUuid(rawId, accountScope === undefined ? "cascade" : `cascade\0${accountScope}`);
+}
 
 export interface ProtocolContext {
   readonly model: Model | undefined;
@@ -30,7 +43,11 @@ export function nativeAgentRequest(payload: unknown, context: ProtocolContext): 
   const parsed = envelope.parse(payload);
   const requestId = parsed.requestId.split("/");
   const rawCascadeId = context.sessionManager.getSessionId();
-  const cascadeId = outboundWireUuid(rawCascadeId, "cascade");
+  // stream.ts scopes the hook to the active account profile so a resume after
+  // an account switch cannot reuse the previous account's cascade. The scope
+  // also separates child roots while keeping the raw host IDs off the wire.
+  const accountScope = cascadeScope.getStore();
+  const cascadeId = nativeCascadeUuid(rawCascadeId, accountScope);
   const labels: Record<string, string> = { ...parsed.request.labels, cascade_id: cascadeId };
   const root = labels.root_cascade_id;
   const previousCascade = parsed.request.labels.cascade_id;
@@ -39,7 +56,7 @@ export function nativeAgentRequest(payload: unknown, context: ProtocolContext): 
   if (!root || root === previousCascade || root === rawCascadeId || root === cascadeId)
     labels.root_cascade_id = cascadeId;
   else if (!replay || !z.uuidv4().safeParse(root).success)
-    labels.root_cascade_id = outboundWireUuid(root, "cascade");
+    labels.root_cascade_id = nativeCascadeUuid(root, accountScope);
   requestId[1] = cascadeId;
   const previousTrajectory = requestId[3];
   if (labels.trajectory_id && previousTrajectory && previousTrajectory !== labels.trajectory_id) {

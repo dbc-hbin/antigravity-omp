@@ -24,7 +24,7 @@ OMP를 다시 시작하고 `/login`에서 Google Antigravity에 로그인한 뒤
 ## 클라이언트 신원 모킹
 
 - User-Agent는 선택한 `agy` 바이너리에서 버전과 changelist를 읽어 `antigravity/cli/<version> (aidev_client; os_type=<os>; arch=<arch>; cl=<changelist>; auth_method=consumer)` 형식으로 만듭니다.
-- 바이너리에서 버전과 changelist를 찾지 못하면 `1.6.0`과 `1046865824`를 사용합니다.
+- `agy` 바이너리를 찾지 못하거나 버전과 changelist 중 하나라도 읽지 못하면 User-Agent를 만들 때 오류가 발생합니다. 이전 버전으로 대체하지 않습니다.
 - User-Agent에 telemetry 속성을 붙이지 않습니다.
 - 모든 CCPA와 AICode 요청에 `X-Aicode-Account-Track: consumer`를 넣습니다.
 - 생성 요청에는 모델 헤더나 호출 헤더의 `X-Goog-Request-Reason`과 `X-Goog-User-Project`만 선택적으로 넘깁니다. `X-Aicode-Account-Track`과 인증 헤더는 호출자가 바꾸지 못합니다.
@@ -61,7 +61,7 @@ TLS ClientHello는 선택한 `agy` 바이너리에서 정적으로 추출합니�
 ## CCPA 생성 요청 모킹
 
 - 요청 envelope는 `requestType: "agent"`, `userAgent: "antigravity"`, 고정 `sessionId`, `requestId: "agent/<cascade>/<timestamp>/<trajectory>/<step>"`를 사용합니다.
-- OMP 세션 ID는 외부로 그대로 나가지 않습니다. 영속 설치 salt로 UUIDv4 형태의 `cascade_id`/`root_cascade_id`를 결정적으로 만들고 같은 값을 `requestId`, `labels`, 텔레메트리에 사용합니다.
+- OMP 세션 ID는 외부로 그대로 나가지 않습니다. 영속 설치 salt로 `(OMP 세션 ID, 계정 프로필)`을 UUIDv4 형태의 `cascade_id`/`root_cascade_id`로 결정적으로 만들고 같은 값을 `requestId`, `labels`, 텔레메트리에 사용합니다. 같은 OMP 세션에서 계정을 바꾸면 cascade·trajectory·`last_execution_id`·telemetry 초기화 상태도 새 계정 기준으로 분리됩니다. assistant 메시지의 thinking/text/tool signature는 메시지 `providerPayload`에 기록한 `antigravityReplayOwner`(계정 프로필, `credentialId`, 토큰, 프로젝트 해시)와 현재 요청의 owner가 같을 때만 재전송합니다. 계정·토큰·프로젝트가 다르거나 태그가 없는 이전 메시지의 signature와 thinking은 재전송하지 않습니다.
 - `labels`에 `cascade_id`, `root_cascade_id`, `trajectory_id`, `request_id`, `last_step_index`, `model_enum`, `used_claude`, `used_claude_conservative`, `used_non_gemini_model`을 채웁니다.
 - 함수 선언은 항상 typed schema로 보냅니다. `toolConfig`는 명시한 경우에만 넣고 Gemini 계열 `auto`는 `VALIDATED`, 그 밖의 `auto`는 `AUTO`, `required`는 `ANY`, `none`은 `NONE`, 이름 지정은 `ANY`와 `allowedFunctionNames`를 사용합니다.
 - `maxOutputTokens`와 `thinkingConfig`는 계정 모델 roster 값을 사용합니다. thinking level은 대문자 CCPA enum으로 보냅니다.
@@ -112,16 +112,15 @@ The USER will send you requests, which you must always prioritize addressing. Us
 ## 텔레메트리 모킹
 
 - `https://play.googleapis.com/log`로 HTTP/2 POST를 보냅니다. `Content-Type`은 `application/octet-stream`입니다. 생성 배치는 성공한 요청에만 보냅니다. 전송 준비나 업로드 실패는 생성 결과에 영향을 주지 않습니다.
-- `agy` 1.5.32 캡처의 startup 25개와 generation 20개 템플릿에서 현재 실행과 연결할 수 없는 캡처 전용 이벤트를 제외하고 startup 14개와 generation 17개를 보냅니다. 전송 껍데기의 `clientInfo`, `logSource`, `requestTime`은 매번 새로 만듭니다.
-- 계정 프로필별 설치 ID(`machineId`, `installation_id`, `antigravity_ide_installation_id`)는 영속 저장해 재사용합니다. `cascade_id`, `trajectory_id`, `request_id`, `responseId`, `sessionId`, 실제 모델명·enum, tier/region, 지연 시간을 실행 컨텍스트에서 주입합니다. 캡처의 고정 `responseId`, 32자리 hex, 플레이스홀더 UUID, 모델 플레이스홀더는 제거합니다.
-- 이벤트의 epoch 타임스탬프는 현재 시각 기준으로 이동하고, 계정 런타임별 직렬 큐로 startup 뒤 generation 순서를 유지합니다. 종료·토큰 만료 시 대기 중인 전송을 취소합니다.
-- 이벤트 배치는 `logSource 2747`, Bearer 인증, 중첩 `clientInfo`를 사용합니다.
-- 배치 전송에 성공하면 `logSource 2992` 업로드 보고서를 인증 헤더 없이 보냅니다. 보고서의 필드 20에는 압축 전 배치 크기, 필드 21에는 브리지가 실제 전송한 바이트 수를 기록합니다.
-- 캡처한 1.5.32 환경에서는 1024바이트 이상인 이벤트 배치를 gzip으로 압축하고 145바이트 보고서는 압축하지 않았습니다. 현재 기준은 아래 요청 압축 모킹 규칙을 따릅니다.
+- 고정 1.5.32 템플릿은 제거했습니다. agy 1.6.1 `JetskiTelemetryExtension` 스키마로 런타임에서 이벤트를 직접 만듭니다. startup은 control warmup에서 측정한 `project_resolved_ms`와 `duration_ms`를 담은 native `startup_completed`를 기록하고, generation은 trajectory/state 초기화(최초 1회, native state fields 3/4 포함), `time_to_first_token`, trajectory step, packed step index가 있는 planner/model generator metadata, execution metadata를 실제 응답 ID·요청 trace ID·모델·tier/region·토큰 사용량·지연·종료 이유로 채웁니다. trajectory와 state 초기화는 각각 독립적으로 전달 여부를 추적하므로 200개 배치 한도로 나뉜 뒤 만료되어도 남은 초기화 이벤트를 다시 보냅니다. 숫자 `ExtraMetadata`는 field 3 `int_value`를 함께 쓰고, 업로드 보고서 `LogEvent`는 field 1/6만 사용합니다. workspace URI는 명시적으로 제공된 경우에만 보내고 `process.cwd()`를 합성하지 않습니다. OMP에서 발생하지 않은 이벤트는 합성하지 않습니다.
+- 계정 프로필별 설치 ID(`machineId`, `installation_id`, `antigravity_ide_installation_id`)는 영속 저장해 재사용합니다. 실제 `cascade_id`, `trajectory_id`, `state_id`, `request_trace_id`, `responseId`, `sessionId`, 모델명·enum, tier/region, 지연 시간을 실행 컨텍스트에서 파생합니다. 캡처의 고정 `responseId`, 32자리 hex, 플레이스홀더 UUID, 모델 플레이스홀더는 사용하지 않습니다.
+- 런타임별 Clearcut 큐는 100,000개/512MiB 한도, 업로드당 200개/120MiB 한도, 5초 주기 flush를 따릅니다. HTTP 200만 성공으로 보고, 408/429/5xx는 이벤트를 보존해 나중에 다시 보내며, 그 밖의 비성공 응답은 이벤트를 버리고 집계합니다. 토큰이 없으면 최대 3회 인증을 지연합니다. 클라이언트는 refresh 가능한 provider에 한해 401을 최대 3회 재시도하지만, production telemetry는 runtime의 고정 request token을 사용하므로 401 배치를 재전송하지 않고 버립니다. 각 배치와 업로드 보고서는 큐에 넣은 caller transport에 고정되고, metalogger 보고서 창도 transport별로 분리됩니다. 동시 flush는 직렬화되어 같은 배치를 중복 전송하지 않으며, 종료 시 마지막 flush는 이미 진행 중인 주기 업로드가 있거나 최종 업로드가 abort를 무시해도 제한 시간 안에 transport 종료 전에 수행합니다. 같은 계정·프로젝트·trajectory에 겹친 토큰은 초기화 이벤트를 한 번만 보내도록 조정합니다. 토큰 만료 시 제어 요청과 진행 중 업로드를 취소하고 대기 큐를 버립니다.
+- 이벤트 배치는 `logSource 2747`, Bearer 인증, 중첩 `clientInfo`를 사용합니다. 업로드 통계는 metalogger 창에 누적되고, 60초마다 점검해 3600초 또는 300초+1MiB 초과 시 `logSource 2992` 보고서를 인증 헤더 없이 보냅니다. 창에는 `logger_id`, 시퀀스, 시작/종료 시각, 기록 수, 업로드 통계, drop 수, `is_final`이 들어갑니다. 업로드 통계의 필드 20과 21에는 모두 압축 전 배치 크기를 기록합니다.
+- Clearcut은 1024바이트 이상인 이벤트 배치를 gzip으로 압축합니다. 생성 요청의 크기 상한과 압축률 조건은 적용하지 않습니다. 업로드 보고서는 압축하지 않습니다. 사이드카가 해당 호스트에서 415를 받아 압축을 끄면 Clearcut 배치도 원본으로 보냅니다.
 
 ## 요청 압축 모킹
 
-생성 요청과 텔레메트리 배치의 gzip 기준은 다음 순서로 정합니다.
+생성 요청의 gzip 기준은 다음 순서로 정합니다.
 
 1. `AGY_GZIP_REQUEST_MIN_BYTES`에 양의 정수가 있으면 그 값을 씁니다.
 2. 아니면 두 `fetchConfig` 응답에서 처음 나온 유효한 `gzip-request-min-bytes` 값을 씁니다.

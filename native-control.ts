@@ -23,13 +23,16 @@ interface ControlClient {
 
 export interface NativeRuntime {
   cancelExpiry?: () => void;
+  onExpire?: (() => void) | undefined;
   readonly fetcher: FetchImpl;
   gzipMinimum: number;
   tier?: string;
   region?: string;
-  ready?: Promise<void>;
+  ready?: Promise<void> | undefined;
   readonly acls: Map<string, Promise<void>>;
   readonly signal: AbortSignal;
+  readonly abort: () => void;
+  readonly dispose: () => void;
 }
 
 const runtimes = new Map<string, NativeRuntime>();
@@ -120,11 +123,26 @@ export function warmNativeControlPlane(
   const authorization = authorizationOf(credentials.token);
   let runtime = runtimes.get(authorization);
   if (!runtime) {
-    runtime = { fetcher, gzipMinimum: 0, acls: new Map(), signal: controlLifetime.signal };
+    const lifetime = controlLifetime.signal;
+    const controller = new AbortController();
+    const abort = () => controller.abort(lifetime.reason);
+    if (lifetime.aborted) abort();
+    else lifetime.addEventListener("abort", abort, { once: true });
+    runtime = {
+      fetcher,
+      gzipMinimum: 0,
+      acls: new Map(),
+      signal: controller.signal,
+      abort,
+      dispose: () => lifetime.removeEventListener("abort", abort),
+    };
     runtimes.set(authorization, runtime);
   }
   if (credentials.expiresAt && !runtime.cancelExpiry) {
     runtime.cancelExpiry = scheduleExpiry(credentials.expiresAt, () => {
+      runtime.onExpire?.();
+      runtime.abort();
+      runtime.dispose();
       runtimes.delete(authorization);
       setNativeGzipMinimum(authorization, 0);
     });
@@ -133,7 +151,7 @@ export function warmNativeControlPlane(
   const project = credentials.projectId;
   if (!project) return Promise.resolve();
   const client = { authorization, fetcher, signal: runtime.signal, onEvent };
-  runtime.ready = Promise.resolve().then(async () => {
+  const ready = Promise.resolve().then(async () => {
     const status = await postControl(client, "loadCodeAssist", {
       metadata: { ideType: "ANTIGRAVITY" },
     });
@@ -155,7 +173,11 @@ export function warmNativeControlPlane(
       setNativeGzipMinimum(authorization, minimum);
     }
   });
-  return runtime.ready;
+  runtime.ready = ready;
+  void ready.catch(() => {
+    if (runtime.ready === ready) runtime.ready = undefined;
+  });
+  return ready;
 }
 
 /** Write the trajectory ACL once per token, endpoint and trajectory. */
@@ -169,7 +191,7 @@ export async function writeTrajectoryAcls(
   const runtime = runtimes.get(authorization);
   if (!runtime) return;
   const endpoint = baseUrl.replace(/\/+$/, "");
-  const key = JSON.stringify([endpoint, trajectoryId]);
+  const key = JSON.stringify([credentials.projectId ?? "", endpoint, trajectoryId]);
   const existing = runtime.acls.get(key);
   if (existing) return existing;
   const client = { authorization, fetcher: fetcher ?? runtime.fetcher, signal: runtime.signal };
@@ -186,8 +208,12 @@ export function nativeRuntimeFor(token: string): NativeRuntime | undefined {
 
 export function clearNativeControlState(): void {
   controlLifetime.abort();
-  controlLifetime = new AbortController();
-  for (const runtime of runtimes.values()) runtime.cancelExpiry?.();
+  for (const runtime of runtimes.values()) {
+    runtime.cancelExpiry?.();
+    runtime.abort();
+    runtime.dispose();
+  }
   runtimes.clear();
+  controlLifetime = new AbortController();
   clearNativeRequestConfig();
 }

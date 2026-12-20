@@ -10,7 +10,9 @@ import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./exte
 import { antigravityUserAgent, CCPA_ENDPOINT } from "./auth";
 import { clearNativeModels, discoverNativeModels, ensureNativeRoster, nativeModelDetails, nativeWireModel } from "./native-models";
 import { antigravityFetch } from "./transport";
-import { outboundWireUuid } from "./native-wire-identity";
+import { accountProfileKey } from "./native-wire-identity";
+import { nativeCascadeUuid } from "./protocol";
+import { flushNativeTelemetry, shutdownNativeTelemetry } from "./native-telemetry";
 import { envelope } from "./wire";
 
 const cases: { id: string; choice?: ToolChoice; modelProvider?: string; mode?: string; names?: string[] }[] = [
@@ -441,8 +443,8 @@ test.each(cases)(
         request: {
           sessionId: "-3750763034362895579",
           labels: {
-            cascade_id: outboundWireUuid("http-session", "cascade"),
-            root_cascade_id: outboundWireUuid("http-session", "cascade"),
+            cascade_id: nativeCascadeUuid("http-session", accountProfileKey({ token: "local-test-token" })),
+            root_cascade_id: nativeCascadeUuid("http-session", accountProfileKey({ token: "local-test-token" })),
             model_enum:
               id === "claude-sonnet-4-6"
                 ? "MODEL_PLACEHOLDER_M35"
@@ -781,6 +783,8 @@ test.each(["cold", "refreshed"])("(roster boundary) uses only the caller transpo
       },
     });
     expect(result.stopReason).toBe("stop");
+    await flushNativeTelemetry();
+    await shutdownNativeTelemetry();
     const invocation = (auth: string) => [
       [auth, `${model.baseUrl}${aclPath}`],
       [auth, `${model.baseUrl}${generationPath}`],
@@ -917,9 +921,68 @@ test("keeps shared-wire budget efforts when no separate tier route is required",
 test("restores the original fetch after overlapping extension lifetimes", async () => {
   const original = globalThis.fetch;
   const [first, second] = await Promise.all([loadExtension(), loadExtension()]);
-  first.close();
+  await first.close();
   expect(globalThis.fetch).not.toBe(original);
-  second.close();
+  await second.close();
+  expect(globalThis.fetch).toBe(original);
+});
+
+test("keeps provider streams active when a newer overlapping lifetime closes first", async () => {
+  const [first, second] = await Promise.all([loadExtension(), loadExtension()]);
+  await second.close();
+  const model = first.projected.find(({ id }) => id === "gemini-3.8-flash");
+  if (!model) throw new Error("Missing overlapping Flash fixture model");
+  const result = await generate(model, {
+    apiKey: fixtureKey("fixture-account-token", "fixture-project"),
+    fetch: fixtureFetch({
+      tokens: ["fixture-account-token"],
+      receive: async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname === probePath) return Response.json(fixtureRoster);
+        return okGeneration();
+      },
+    }),
+  });
+  expect(result.stopReason).toBe("stop");
+  await first.close();
+});
+
+test("keeps the fetch wrapper installed while an earlier extension drain is pending", async () => {
+  const original = globalThis.fetch;
+  const fixture = await loadExtension();
+  const model = fixture.projected.find(({ id }) => id === "gemini-3.8-flash");
+  if (!model) throw new Error("Missing draining Flash fixture model");
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const base = fixtureFetch({
+    tokens: ["fixture-account-token"],
+    receive: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === probePath) return Response.json(fixtureRoster);
+      return okGeneration();
+    },
+  });
+  const slowTelemetry: FetchImpl = async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === telemetryUrl && init?.method === "POST") {
+      started.resolve();
+      await release.promise;
+      return new Response(null, { status: 200 });
+    }
+    return base(input, init);
+  };
+  const result = await generate(model, {
+    apiKey: fixtureKey("fixture-account-token", "fixture-project"),
+    fetch: slowTelemetry,
+  });
+  expect(result.stopReason).toBe("stop");
+  const closing = fixture.close();
+  await started.promise;
+  const second = await loadExtension();
+  await second.close();
+  expect(globalThis.fetch).not.toBe(original);
+  release.resolve();
+  await closing;
   expect(globalThis.fetch).toBe(original);
 });
 

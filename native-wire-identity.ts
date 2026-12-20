@@ -169,3 +169,23 @@ export function accountProfileKey(parts: AccountProfileParts): string {
   if (parts.token) return `token:${createHash("sha256").update(parts.token).digest("hex")}`;
   return "default";
 }
+
+/**
+ * Opaque provider-specific owner for signature/thinking replay. It includes
+ * the resolved account profile, stored-row id (when present), token and project
+ * without exposing credentials in session files.
+ */
+export function signatureReplayOwner(
+  accountProfile: string,
+  credentialId: number | string | undefined,
+  token: string,
+  projectId = "",
+): string {
+  return createHash("sha256").update(JSON.stringify([
+    "antigravity-signature-owner-v1",
+    accountProfile,
+    credentialId ?? null,
+    token,
+    projectId,
+  ])).digest("hex");
+}

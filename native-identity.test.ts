@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { antigravityUserAgent } from "./auth";
-import { resolveNativeClientBinary } from "./native-identity";
+import { resolveNativeClientBinary, resolveNativeClientIdentity } from "./native-identity";
 
 const originalAgyPath = process.env.PI_AGY_PATH;
 let directory: string | undefined;
@@ -91,10 +91,16 @@ test("reads the 1.6 layout where the version is separated from the anchor table"
   expect(antigravityUserAgent()).toBe(expectedUserAgent("1.6.0", "1046865824"));
 });
 
-test("falls back to a last-known consumer identity when no readable binary matches", () => {
+test.each(["missing", "invalid", "blank"])("rejects a %s agy override instead of emitting a stale User-Agent", (state) => {
   const path = fixture("9.8.7", "1234567890");
   process.env.PI_AGY_PATH = path;
-  writeFileSync(path, "not an agy binary");
+  expect(antigravityUserAgent()).toBe(expectedUserAgent("9.8.7", "1234567890"));
+  if (state === "missing") rmSync(path);
+  else if (state === "invalid") writeFileSync(path, "not an agy binary");
+  else process.env.PI_AGY_PATH = " ";
+
+  const error = "Cannot resolve installed agy binary identity; refusing to emit stale User-Agent.";
   expect(resolveNativeClientBinary()).toBeUndefined();
-  expect(antigravityUserAgent()).toBe(expectedUserAgent("1.6.0", "1046865824"));
+  expect(resolveNativeClientIdentity).toThrow(error);
+  expect(antigravityUserAgent).toThrow(error);
 });

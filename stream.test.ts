@@ -15,6 +15,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { z } from "zod";
 import { fixtureFetch, fixtureRoster, loadExtension, loopbackJson } from "./extension-fixture";
 import { rememberNativeModels } from "./native-models";
+import { accountProfileKey, signatureReplayOwner } from "./native-wire-identity";
 import { API_ID } from "./stream";
 import { antigravityFetch } from "./transport";
 import { envelope } from "./wire";
@@ -29,15 +30,37 @@ const image = {
   url: "https://example.invalid/image.png",
 };
 
-function assistant(content: AssistantMessage["content"]): AssistantMessage {
+type AssistantOverrides = Omit<Partial<AssistantMessage>, "credentialId" | "providerPayload"> & {
+  credentialId?: number | undefined;
+  providerPayload?: AssistantMessage["providerPayload"] | undefined;
+};
+
+function replayOwnerFor(credentialId: number | undefined = 1, token = "local-test-token", project = "test-project") {
+  return signatureReplayOwner(accountProfileKey({ credentialId, token }), credentialId, token, project);
+}
+
+function assistant(
+  content: AssistantMessage["content"],
+  overrides: AssistantOverrides = {},
+): AssistantMessage {
+  const { credentialId: explicitCredentialId, providerPayload: explicitProviderPayload, ...rest } = overrides;
+  const credentialId = "credentialId" in overrides ? explicitCredentialId : 1;
+  const providerPayload = "providerPayload" in overrides
+    ? explicitProviderPayload
+    : credentialId === undefined
+      ? undefined
+      : { type: "antigravityReplayOwner", owner: replayOwnerFor(credentialId) } as unknown as AssistantMessage["providerPayload"];
   return {
     role: "assistant",
     api: API_ID,
     provider: "google-antigravity",
     model: "gemini-3.8-flash",
+    ...(credentialId === undefined ? {} : { credentialId }),
+    ...(providerPayload === undefined ? {} : { providerPayload }),
     content,
     stopReason: "toolUse",
     timestamp: 0,
+    ...rest,
     usage: {
       input: 0,
       output: 0,
@@ -55,9 +78,14 @@ function sse(parts: Record<string, unknown>[], finishReason: string | null = "ST
   })}\n\n`;
 }
 
+type CaptureOptions = Omit<SimpleStreamOptions, "apiKey" | "fetch" | "credentialId"> & {
+  token?: string;
+  credentialId?: number | undefined;
+};
+
 async function capture(
   context: Context,
-  options?: Omit<SimpleStreamOptions, "apiKey" | "fetch"> & { token?: string },
+  options?: CaptureOptions,
   details: Record<string, unknown> = {},
   modelId = "gemini-3.8-flash",
   response = 'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}\n\n',
@@ -99,10 +127,14 @@ async function capture(
     rememberNativeModels({ token: "local-test-token", projectId: "test-project" }, {
       models: Object.fromEntries(wireIds.map((id) => [id, row])),
     }, model.baseUrl);
-    const { token = "local-test-token", ...streamOptions } = options ?? {};
+    const rawOptions = options ?? {};
+    const hasCredentialId = "credentialId" in rawOptions;
+    const { token = "local-test-token", credentialId: explicitCredentialId, ...streamOptions } = rawOptions;
+    const credentialId = hasCredentialId ? explicitCredentialId : 1;
     const stream = streamSimple(model, context, {
       apiKey: JSON.stringify({ token, projectId: "test-project" }),
       fetch: fixtureFetch({ tokens: [token], baseUrl: model.baseUrl, receive: antigravityFetch }),
+      ...(credentialId === undefined ? {} : { credentialId }),
       ...streamOptions,
       onPayload: async (payload) => {
         if (typeof payloadHook !== "function") throw new Error("Missing provider hook");
@@ -635,6 +667,134 @@ test("rejects an invalid encoded thought signature before generation", async () 
   });
   expect(body).toBeUndefined();
   expect(result.errorMessage).toContain("Invalid base64 Antigravity thought signature");
+});
+
+test("does not replay another credential's signed thinking after an account switch", async () => {
+  const prior = {
+    ...assistant([
+      { type: "thinking", thinking: "Plan", thinkingSignature: "c2ln" },
+      { type: "text", text: "Checking", textSignature: "dGV4dA==" },
+      { type: "toolCall", id: "one", name: "inspect", arguments: {}, thoughtSignature: "Y2FsbA==" },
+    ]),
+    credentialId: 1,
+  };
+  const context: Context = {
+    messages: [
+      { role: "user", content: "Continue", timestamp: 0 },
+      prior,
+      {
+        role: "toolResult",
+        toolCallId: "one",
+        toolName: "inspect",
+        content: [{ type: "text", text: "Done" }],
+        isError: false,
+        timestamp: 0,
+      },
+    ],
+  };
+  const switched = await capture(context, { credentialId: 2 });
+  expect(switched.result.stopReason).toBe("stop");
+  expect(switched.body).toHaveProperty("request.contents.1", { role: "model", parts: [
+    { text: "Checking" },
+    { functionCall: { id: "one", name: "inspect", args: {} }, thoughtSignature: nativeUnsignedSignature },
+  ] });
+  const switchedRaw = JSON.stringify(switched.body);
+  expect(switchedRaw).not.toContain("c2ln");
+  expect(switchedRaw).not.toContain("dGV4dA==");
+  expect(switchedRaw).not.toContain("Y2FsbA==");
+
+  const same = await capture(context, { credentialId: 1 });
+  expect(same.result.stopReason).toBe("stop");
+  expect(same.body).toHaveProperty("request.contents.1", { role: "model", parts: [
+    { text: "Plan", thought: true },
+    { text: "Checking", thoughtSignature: "c2ln" },
+    { functionCall: { id: "one", name: "inspect", args: {} }, thoughtSignature: "Y2FsbA==" },
+  ] });
+});
+
+test("treats untagged legacy history as foreign to a known credential", async () => {
+  const prior = assistant([
+    { type: "thinking", thinking: "legacy plan", thinkingSignature: "c2ln" },
+    { type: "text", text: "Checking", textSignature: "dGV4dA==" },
+    { type: "toolCall", id: "one", name: "inspect", arguments: {}, thoughtSignature: "Y2FsbA==" },
+  ], { credentialId: undefined });
+  const { body, result } = await capture({
+    messages: [
+      { role: "user", content: "Continue", timestamp: 0 },
+      prior,
+      {
+        role: "toolResult", toolCallId: "one", toolName: "inspect",
+        content: [{ type: "text", text: "Done" }], isError: false, timestamp: 0,
+      },
+    ],
+  }, { credentialId: 2 });
+  expect(result.stopReason).toBe("stop");
+  expect(body).toHaveProperty("request.contents.1", { role: "model", parts: [
+    { text: "Checking" },
+    { functionCall: { id: "one", name: "inspect", args: {} }, thoughtSignature: nativeUnsignedSignature },
+  ] });
+  const raw = JSON.stringify(body);
+  expect(raw).not.toContain("legacy plan");
+  expect(raw).not.toContain("c2ln");
+  expect(raw).not.toContain("dGV4dA==");
+  expect(raw).not.toContain("Y2FsbA==");
+});
+
+test("derives stable signature ownership when the host omits credentialId", async () => {
+  const first = await capture(
+    { messages: [{ role: "user", content: "first", timestamp: 0 }] },
+    { credentialId: undefined },
+  );
+  expect(first.result.credentialId).toBeUndefined();
+  expect((first.result.providerPayload as { type?: unknown } | undefined)?.type).toBe("antigravityReplayOwner");
+  expect(typeof (first.result.providerPayload as { owner?: unknown } | undefined)?.owner).toBe("string");
+  const prior = assistant([
+    { type: "thinking", thinking: "same owner plan", thinkingSignature: "c2ln" },
+    { type: "text", text: "Checking", textSignature: "dGV4dA==" },
+  ], { credentialId: undefined, providerPayload: first.result.providerPayload });
+  const second = await capture({
+    messages: [
+      { role: "user", content: "second", timestamp: 0 },
+      prior,
+    ],
+  }, { credentialId: undefined });
+  expect(second.result.stopReason).toBe("stop");
+  expect(second.result.providerPayload).toEqual(first.result.providerPayload);
+  expect(second.body).toHaveProperty("request.contents.1", { role: "model", parts: [
+    { text: "same owner plan", thought: true },
+    { text: "Checking", thoughtSignature: "c2ln" },
+  ] });
+});
+
+test("replay owners change when token or project changes even with the same credential row", () => {
+  const first = signatureReplayOwner("credential:1", 1, "token-a", "project-a");
+  expect(first).toBe(signatureReplayOwner("credential:1", 1, "token-a", "project-a"));
+  expect(first).not.toBe(signatureReplayOwner("credential:1", 1, "token-b", "project-a"));
+  expect(first).not.toBe(signatureReplayOwner("credential:1", 1, "token-a", "project-b"));
+});
+
+test("does not replay foreign thinking text when circulation is enabled", async () => {
+  const prior = assistant([
+    { type: "thinking", thinking: "private foreign plan", thinkingSignature: "c2ln" },
+    { type: "text", text: "Checking" },
+    { type: "toolCall", id: "one", name: "inspect", arguments: {}, thoughtSignature: "Y2FsbA==" },
+  ], { credentialId: 1 });
+  const { body, result } = await capture({
+    messages: [
+      { role: "user", content: "Continue", timestamp: 0 },
+      prior,
+      {
+        role: "toolResult", toolCallId: "one", toolName: "inspect",
+        content: [{ type: "text", text: "Done" }], isError: false, timestamp: 0,
+      },
+    ],
+  }, { credentialId: 2 }, { supportsThoughtCirculation: true, supportsThinking: true });
+  expect(result.stopReason).toBe("stop");
+  expect(body).toHaveProperty("request.contents.1", { role: "model", parts: [
+    { text: "Checking" },
+    { functionCall: { id: "one", name: "inspect", args: {} }, thoughtSignature: nativeUnsignedSignature },
+  ] });
+  expect(JSON.stringify(body)).not.toContain("private foreign plan");
 });
 
 test.each(["\n", "\r\n"])("changes only the host identity in the outgoing system prompt (%j)", async (newline) => {

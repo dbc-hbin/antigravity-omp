@@ -2,10 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import antigravityExtension from "./index";
-import { nativeAgentRequest, type ProtocolContext } from "./protocol";
+import { nativeAgentRequest, nativeCascadeUuid, withNativeCascadeScope, type ProtocolContext } from "./protocol";
 import { envelope, json, nativeWireRequest } from "./wire";
 import { rememberNativeModels } from "./native-models";
 import { antigravityUserAgent } from "./auth";
@@ -56,6 +57,54 @@ test("keeps a child cascade and its parent private and stable when the hook runs
   expect(JSON.stringify(first)).not.toContain(session);
   expect(JSON.stringify(first)).not.toContain(parent);
   expect(nativeAgentRequest(structuredClone(first), context)).toEqual(first);
+});
+
+test("separates cascade and child root by account scope on one host session", () => {
+  const session = "01946071-a493-7ddf-868c-f90e127579bc";
+  const parent = "df5cf718-cb40-4df4-882d-f6326ce44342";
+  const trajectory = "cd1f7145-5919-44ad-84f8-6a95a3589f36";
+  const context: ProtocolContext = {
+    model: buildModel({
+      provider: "google-antigravity", api: API_ID, id: "gemini-3.8-flash", name: "Flash",
+      baseUrl: "https://daily-cloudcode-pa.googleapis.com", input: ["text"],
+      contextWindow: 1_000_000, maxTokens: 65536, reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }),
+    sessionManager: { getSessionId: () => session, getBranch: () => [] },
+  };
+  const payload = () => ({
+    project: "p", model: "gemini-3.8-flash", requestId: `agent/${session}/123/original/3`,
+    request: {
+      sessionId: session,
+      labels: {
+        cascade_id: session, root_cascade_id: parent,
+        trajectory_id: trajectory, request_id: "original-2",
+      },
+    },
+  });
+  const under = (scope: string) =>
+    envelope.parse(withNativeCascadeScope(scope, () => nativeAgentRequest(payload(), context)));
+  const a = under("account:a");
+  const b = under("account:b");
+  const cascadeA = nativeCascadeUuid(session, "account:a");
+  const rootA = nativeCascadeUuid(parent, "account:a");
+  const cascadeB = nativeCascadeUuid(session, "account:b");
+  const rootB = nativeCascadeUuid(parent, "account:b");
+  expect(a.request.labels).toMatchObject({
+    cascade_id: cascadeA, root_cascade_id: rootA, trajectory_id: trajectory, request_id: `${trajectory}-2`,
+  });
+  expect(a.requestId).toBe(`agent/${cascadeA}/123/${trajectory}/3`);
+  expect(b.request.labels).toMatchObject({ cascade_id: cascadeB, root_cascade_id: rootB });
+  expect(cascadeA).toMatch(uuidV4);
+  expect(cascadeB).toMatch(uuidV4);
+  expect(cascadeA).not.toBe(cascadeB);
+  expect(rootA).not.toBe(rootB);
+  expect(rootA).not.toBe(cascadeA);
+  expect(under("account:a")).toEqual(a);
+  expect(withNativeCascadeScope("account:a", () => nativeAgentRequest(structuredClone(a), context))).toEqual(a);
+  expect(JSON.stringify(a)).not.toContain("account:a");
+  expect(JSON.stringify(a)).not.toContain(session);
+  expect(JSON.stringify(a)).not.toContain(parent);
 });
 
 test("reloads private installation identities independently of credential refresh", () => {
@@ -571,10 +620,130 @@ test("sends the audited native identity and agent envelope on an actual HTTP req
         requestType: "agent",
         request: {
           sessionId: "-3750763034362895579",
-          labels: { cascade_id: outboundWireUuid("http-session", "cascade") },
+          labels: { cascade_id: nativeCascadeUuid("http-session", accountProfileKey({ token: "local-test-token" })) },
           generationConfig: { maxOutputTokens: 65536, thinkingConfig: { thinkingBudget: 0 } },
         },
       });
+    } finally {
+      try {
+        if (typeof shutdown === "function") shutdown({}, {
+          model: undefined,
+          abort() { throw new Error("Unexpected agent abort without a selected model"); },
+        });
+      } finally {
+        await server.stop(true);
+      }
+    }
+  } finally {
+    if (originalGzipMinimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+    else process.env.AGY_GZIP_REQUEST_MIN_BYTES = originalGzipMinimum;
+  }
+});
+
+test("changes cascade when switching accounts in one OMP session", async () => {
+  const originalGzipMinimum = process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+  try {
+    delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
+    const generationBodies: unknown[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const authorization = request.headers.get("authorization") ?? "anonymous";
+        if (new URL(request.url).pathname === "/v1internal:streamGenerateContent")
+          generationBodies.push(await loopbackJson(request));
+        return new Response(
+          `data: ${JSON.stringify({
+            response: {
+              responseId: `execution-${authorization}`,
+              candidates: [{ content: { role: "model", parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+            },
+          })}\n\n`,
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      },
+    });
+    let shutdown: unknown;
+    try {
+      let payloadHook: unknown;
+      antigravityExtension({
+        async setModel() {
+          return true;
+        },
+        on(event, handler) {
+          if (event === "before_provider_request") payloadHook = handler;
+          if (event === "session_shutdown") shutdown = handler;
+        },
+        registerProvider(id, config) {
+          registerOAuthProvider({ id, ...config.oauth });
+        },
+      });
+      const model = buildModel({
+        provider: "google-antigravity", api: API_ID, id: "gemini-3.8-flash", name: "Gemini 3.8 Flash",
+        baseUrl: server.url.origin, reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_000_000, maxTokens: 65536,
+      });
+      const context: ProtocolContext = {
+        model,
+        sessionManager: { getSessionId: () => "shared-http-session", getBranch: () => [] },
+      };
+      for (const [token, projectId] of [
+        ["switch-a-token", "switch-project-a"],
+        ["switch-b-token", "switch-project-b"],
+      ] as const) {
+        rememberNativeModels({ token, projectId }, {
+          models: { "gemini-3.8-flash": { model: "MODEL_PLACEHOLDER_M320", maxOutputTokens: 65536 } },
+        }, model.baseUrl);
+      }
+      const providerSessionState = new Map<string, ProviderSessionState>();
+      const run = async (token: string, projectId: string, accountId: string) => {
+        generationBodies.length = 0;
+        const stream = streamAntigravity(
+          model,
+          { messages: [{ role: "user", content: "Reply OK", timestamp: 0 }] },
+          {
+            apiKey: JSON.stringify({ token, projectId, accountId }),
+            providerSessionState,
+            fetch: fixtureFetch({
+              tokens: ["switch-a-token", "switch-b-token"],
+              baseUrl: server.url.origin,
+              receive(input, init) {
+                const direct = { ...init, proxy: false as const };
+                return antigravityFetch(input, direct);
+              },
+            }),
+            onPayload(payload) {
+              if (typeof payloadHook !== "function") throw new Error("Missing provider request hook");
+              return payloadHook({ payload }, context);
+            },
+          },
+        );
+        for await (const event of stream) {
+          if (event.type === "error") throw new Error(event.error.errorMessage);
+        }
+        if (generationBodies.length !== 1)
+          throw new Error(`Expected one generation body, got ${generationBodies.length}`);
+        return envelope.parse(generationBodies[0]);
+      };
+      const a = await run("switch-a-token", "switch-project-a", "account-switch-a");
+      const b = await run("switch-b-token", "switch-project-b", "account-switch-b");
+      const aAgain = await run("switch-a-token", "switch-project-a", "account-switch-a");
+      const cascadeA = nativeCascadeUuid("shared-http-session", accountProfileKey({ accountId: "account-switch-a" }));
+      const cascadeB = nativeCascadeUuid("shared-http-session", accountProfileKey({ accountId: "account-switch-b" }));
+      expect(a.request.labels).toMatchObject({ cascade_id: cascadeA, root_cascade_id: cascadeA });
+      expect(b.request.labels).toMatchObject({ cascade_id: cascadeB, root_cascade_id: cascadeB });
+      expect(cascadeA).toMatch(uuidV4);
+      expect(cascadeB).toMatch(uuidV4);
+      expect(cascadeA).not.toBe(cascadeB);
+      expect(a.request.labels.trajectory_id).not.toBe(b.request.labels.trajectory_id);
+      expect(aAgain.request.labels).toMatchObject({ cascade_id: cascadeA, root_cascade_id: cascadeA });
+      expect(aAgain.request.labels.trajectory_id).not.toBe(a.request.labels.trajectory_id);
+      expect(a.request.labels.last_execution_id).toBeUndefined();
+      expect(b.request.labels.last_execution_id).toBeUndefined();
+      expect(aAgain.request.labels.last_execution_id).toBeUndefined();
+      expect(JSON.stringify(a)).not.toContain("shared-http-session");
+      expect(JSON.stringify(b)).not.toContain("shared-http-session");
     } finally {
       try {
         if (typeof shutdown === "function") shutdown({}, {

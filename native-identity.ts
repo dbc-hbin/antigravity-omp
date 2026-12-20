@@ -12,13 +12,6 @@ export interface NativeClientBinary {
   identity: NativeClientIdentity;
 }
 
-// Used only when no readable local agy binary can be located. Keep in sync
-// with the newest audited consumer identity when updating this fallback.
-const FALLBACK_IDENTITY: NativeClientIdentity = {
-  version: "1.6.0",
-  cl: "1046865824",
-};
-
 const CHUNK_BYTES = 4 * 1024 * 1024;
 // The version sits up to ~540 bytes before the anchor in agy 1.6.0, so the
 // overlap must cover the whole lookback window plus the anchor itself.
@@ -100,7 +93,7 @@ function managedBinaries(): string[] {
 
 function binaryCandidates(): string[] {
   const override = process.env.PI_AGY_PATH?.trim();
-  if (override) return [override];
+  if (override !== undefined) return [override];
   const names = [process.platform === "win32" ? "agy.exe" : "agy"];
   const candidates: string[] = [];
   for (const directory of (process.env.PATH ?? "").split(delimiter)) {
@@ -175,9 +168,11 @@ export function resolveNativeClientBinary(): NativeClientBinary | undefined {
   return undefined;
 }
 
-/** Resolve the consumer identity from the installed agy binary, with env override and last-known fallback. */
+/** Require a readable agy version and changelist before constructing the User-Agent. */
 export function resolveNativeClientIdentity(): NativeClientIdentity {
-  return resolveNativeClientBinary()?.identity ?? FALLBACK_IDENTITY;
+  const binary = resolveNativeClientBinary();
+  if (!binary) throw new Error("Cannot resolve installed agy binary identity; refusing to emit stale User-Agent.");
+  return binary.identity;
 }
 
 /** Resolve the selected agy binary path without executing it. */

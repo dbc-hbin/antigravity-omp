@@ -44,6 +44,9 @@ test.each(["", "/ccpa"])("reports the exact gzip wireBytes for generation bodies
 });
 
 test.each([
+  { path: "/log", size: 1023, gzipPolicy: "clearcut" },
+  { path: "/log", size: 1024, gzipPolicy: "clearcut", compressed: true },
+  { path: generationPath, size: 4096, gzipPolicy: "none", minimum: "1" },
   { path: generationPath, size: 2048, authorization: configuredAccount, compressed: true },
   { path: generationPath, size: 2047, authorization: configuredAccount },
   { path: generationPath, size: 2048, authorization: "Bearer other-account" },
@@ -56,7 +59,7 @@ test.each([
   { path: generationPath, size: 2, minimum: "1" },
   { path: "/v1internal:loadCodeAssist", size: 2048, minimum: "1" },
   { path: "/oauth/token", size: 2048, minimum: "1" },
-])("applies account gzip limits and environment overrides: %j", async ({ minimum, size, path, authorization, compressed }) => {
+])("applies gzip policies, account limits and environment overrides: %j", async ({ minimum, size, path, authorization, compressed, gzipPolicy }) => {
   setNativeGzipMinimum(configuredAccount, 2048);
   if (minimum === undefined) delete process.env.AGY_GZIP_REQUEST_MIN_BYTES;
   else process.env.AGY_GZIP_REQUEST_MIN_BYTES = minimum;
@@ -72,7 +75,8 @@ test.each([
   });
   const headers = new Headers();
   if (authorization) headers.set("Authorization", authorization);
-  const response = await antigravityFetch(new URL(path, target.url), post({ body, headers }));
+  const init = { ...post({ body, headers }), gzipPolicy };
+  const response = await antigravityFetch(new URL(path, target.url), init);
   expect(await response.text()).toBe("ok");
   const received = await observed.promise;
   expect(received.headers["content-encoding"]).toBe(compressed ? "gzip" : undefined);

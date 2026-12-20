@@ -4,7 +4,7 @@ import type * as tls from "node:tls";
 import { ensureNativeBridgePort, shutdownNativeBridge } from "./native-bridge";
 import { requestGzipMinimum } from "./native-config-store";
 
-type BridgeFetchInit = BunFetchRequestInit & { http2?: boolean };
+type BridgeFetchInit = BunFetchRequestInit & { http2?: boolean; gzipPolicy?: "clearcut" | "none" };
 
 interface BridgeErrorMeta {
   kind?: string;
@@ -442,6 +442,7 @@ export const antigravityFetch: FetchImpl = async (input, init) => {
       ...(typeof options.redirect === "string" ? { redirect: options.redirect } : {}),
       proxyInsecure,
       ...(http2 ? { http2: true } : {}),
+      ...(options.gzipPolicy ? { gzipPolicy: options.gzipPolicy } : {}),
       gzipMinimum: requestGzipMinimum(headers),
       tcpDialTimeoutMs: process.env.AGY_TCP_DIAL_TIMEOUT_MS ?? "",
       tlsHandshakeTimeoutMs: process.env.AGY_TLS_HANDSHAKE_TIMEOUT_MS ?? "",

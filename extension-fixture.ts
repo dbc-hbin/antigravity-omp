@@ -9,17 +9,29 @@ import { CCPA_ENDPOINT, PROVIDER_ID } from "./auth";
 import antigravityExtension from "./index";
 
 type Registration = Parameters<Parameters<typeof antigravityExtension>[0]["registerProvider"]>[1];
-const cleanups = new Set<() => void>();
+const cleanups = new Set<() => unknown>();
+const pendingCloses = new Set<Promise<unknown>>();
 let inheritedGzipMinimum: string | undefined;
 let discoveryDone = Promise.resolve();
 
-function closeExtensions() {
+async function closeExtensions() {
   const failures: unknown[] = [];
   for (const cleanup of [...cleanups].reverse()) {
-    try { cleanup(); } catch (error) { failures.push(error); }
+    try {
+      const result = cleanup();
+      if (result && typeof (result as { then?: unknown }).then === "function") {
+        pendingCloses.add(Promise.resolve(result).catch(() => undefined));
+      }
+    } catch (error) {
+      failures.push(error);
+    }
   }
   unregisterOAuthProvider(PROVIDER_ID);
   unregisterCustomApis("antigravity-extension-test");
+  if (pendingCloses.size) {
+    await Promise.allSettled(pendingCloses);
+    pendingCloses.clear();
+  }
   if (failures.length) throw new AggregateError(failures, "Extension shutdown failed");
 }
 
@@ -156,7 +168,7 @@ export function fixtureFetch(options:
       if (url === "https://play.googleapis.com/log" && init?.method === "POST") {
         const source = protobuf(init.body).one(2);
         if ((source === 2747n && authenticated) || (source === 2992n && authorization === null))
-          return new Response(null, { status: 204 });
+          return new Response(null, { status: 200 });
         throw new Error(`Unexpected telemetry source or authorization for ${String(source)}`);
       }
       if (!authenticated || headers.get("x-aicode-account-track") !== "consumer")
@@ -252,10 +264,14 @@ export async function loadExtension(accounts: readonly FixtureAccount[] = [{
       else process.env.AGY_GZIP_REQUEST_MIN_BYTES = inheritedGzipMinimum;
     }
     if (typeof shutdown !== "function") throw new Error("Missing shutdown hook");
-    shutdown({}, {
+    const result = (shutdown as (event: unknown, context: { model: Model | undefined; abort(): void }) => unknown)({}, {
       model: selectedModel ?? projected.find((model) => model.provider === PROVIDER_ID),
       abort: () => operation.abort(),
     });
+    if (result && typeof (result as { then?: unknown }).then === "function") {
+      pendingCloses.add(Promise.resolve(result).catch(() => undefined));
+    }
+    return result;
   };
   cleanups.add(close);
   const start = sessionStart;

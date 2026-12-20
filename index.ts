@@ -7,7 +7,7 @@ import { antigravityOAuth, CCPA_ENDPOINT, isAntigravityTokenRequest, isAntigravi
 import { clearNativeControlState, type NativeControlCredentials, type NativeControlEvent, warmNativeControlPlane } from "./native-control";
 import { tokenExpiryMs } from "./native-config-store";
 import { clearNativeModels, discoverNativeModels, nativeModelDetails, type NativeModelSpec } from "./native-models";
-import { sendNativeTelemetry } from "./native-telemetry";
+import { sendNativeTelemetry, shutdownNativeTelemetry } from "./native-telemetry";
 import { createNativeTelemetryContext } from "./native-telemetry-context";
 import { accountProfileKey } from "./native-wire-identity";
 import { nativeAgentRequest, type ProtocolContext } from "./protocol";
@@ -57,7 +57,7 @@ interface ExtensionAPI {
   on(event: "session_shutdown", handler: (event: unknown, context: {
     readonly model: Model | undefined;
     abort(): void;
-  }) => void): void;
+  }) => void | Promise<void>): void;
   setModel(model: Model): Promise<boolean>;
   registerProvider(id: string, config: {
     api: Api;
@@ -70,7 +70,27 @@ interface ExtensionAPI {
   }): void;
 }
 
-let fetchInstallation: { previous: typeof fetch; current: typeof fetch; users: number } | undefined;
+interface FetchInstallation {
+  readonly previous: typeof fetch;
+  readonly current: typeof fetch;
+  users: number;
+}
+
+let fetchInstallation: FetchInstallation | undefined;
+const retiredFetches = new WeakSet<typeof fetch>();
+const fetchBases = new WeakMap<typeof fetch, typeof fetch>();
+const pendingDrains = new Set<Promise<void>>();
+let activeProviderLifetime = new AbortController();
+
+function baseFetch(fetchImpl: typeof fetch): typeof fetch {
+  let current = fetchImpl;
+  while (retiredFetches.has(current)) {
+    const base = fetchBases.get(current);
+    if (!base) break;
+    current = base;
+  }
+  return current;
+}
 
 async function readRequestBody(request: Request, signal: AbortSignal, inspectForm: boolean): Promise<ArrayBuffer> {
   if (request.bodyUsed) throw new TypeError("Request body has already been consumed.");
@@ -152,9 +172,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       const startedAt = Date.now();
       await warmNativeControlPlane(account, activeFetch, (event) => events.push(event));
       const endedAt = Date.now();
-      if (events.length && !lifetime.aborted) {
+      if (!released && events.length && !lifetime.aborted) {
         const context = createNativeTelemetryContext({
           accountKey: account.profileKey,
+          projectId: account.projectId,
           model,
           modelName: first.name,
           modelEnum,
@@ -162,6 +183,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           endedAt,
           durationMs: Math.max(0, endedAt - startedAt),
           outcome: "success",
+          controlEvents: events,
         });
         void sendNativeTelemetry(account.token, "startup", activeFetch, context);
       }
@@ -223,7 +245,13 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   const config = {
     api: API_ID,
     baseUrl: CCPA_ENDPOINT,
-    streamSimple: streamAntigravity,
+    streamSimple: (model: Parameters<typeof streamAntigravity>[0], context: Parameters<typeof streamAntigravity>[1], options: Parameters<typeof streamAntigravity>[2]) =>
+      streamAntigravity(model, context, {
+        ...options,
+        signal: options?.signal
+          ? AbortSignal.any([options.signal, activeProviderLifetime.signal])
+          : activeProviderLifetime.signal,
+      }),
     fetchDynamicModels,
     oauth: { ...antigravityOAuth, modifyModels },
     usage: antigravityUsage,
@@ -232,7 +260,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   // Let the host decorate native requests before the Go bridge frames them.
   if (!fetchInstallation) {
-    const previous = globalThis.fetch;
+    if (activeProviderLifetime.signal.aborted) activeProviderLifetime = new AbortController();
+    const previous = baseFetch(globalThis.fetch);
     const current: typeof fetch = Object.assign(
       async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const request = input instanceof Request ? input : undefined;
@@ -283,6 +312,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       },
       { preconnect: previous.preconnect },
     );
+    fetchBases.set(current, previous);
     fetchInstallation = { previous, current, users: 0 };
     globalThis.fetch = current;
   }
@@ -293,11 +323,21 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     released = true;
     if (context.model?.provider === PROVIDER_ID) context.abort();
     if (--installation.users === 0) {
-      if (globalThis.fetch === installation.current) globalThis.fetch = installation.previous;
+      activeProviderLifetime.abort();
+      retiredFetches.add(installation.current);
       fetchInstallation = undefined;
-      clearNativeControlState();
-      clearNativeModels();
-      closeAntigravityTransport();
+      let finishing: Promise<void>;
+      finishing = shutdownNativeTelemetry().finally(() => {
+        pendingDrains.delete(finishing);
+        if (!fetchInstallation && pendingDrains.size === 0) {
+          if (retiredFetches.has(globalThis.fetch)) globalThis.fetch = baseFetch(globalThis.fetch);
+          clearNativeControlState();
+          clearNativeModels();
+          closeAntigravityTransport();
+        }
+      });
+      pendingDrains.add(finishing);
+      return finishing;
     }
   });
   pi.on("before_provider_request", (event, context) => nativeAgentRequest(event.payload, context));

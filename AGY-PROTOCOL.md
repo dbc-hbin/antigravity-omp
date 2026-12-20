@@ -10,17 +10,18 @@
 | `native-code-mode.ts`, `cell-tools.ts` | Project the Eval catalog and map tool references in JavaScript and Python cells. |
 | `auth.ts`, `native-identity.ts`, `native-models.ts` | Handle consumer OAuth, provisioning, client identity, and account model discovery. |
 | `native-control.ts`, `native-config-store.ts` | Fetch account settings, cache the gzip threshold, and write trajectory ACLs. |
-| `native-telemetry.ts` | Wrap captured event templates in the dynamic protobuf envelope and send upload reports. |
-| `native-telemetry-capture.ts` | Hold the captured agy 1.5.32 startup and generation event content with timestamp offsets. |
+| `native-telemetry.ts`, `native-telemetry-client.ts` | Manage per-runtime Clearcut clients, the 200-event/5-second queue, retries, metalogger windows, upload reports, and shutdown flushing. |
+| `native-telemetry-events.ts`, `native-telemetry-schema.ts`, `native-protobuf.ts` | Build dynamic agy 1.6.1 event payloads from the extracted JetskiTelemetryExtension schema and encode protobuf wire data. |
 | `transport.ts`, `native-bridge.ts`, `native-http/` | Route requests to the local Go HTTP and TLS sidecar and manage its lifetime. |
 | `native-tls-profile/`, `build-native-http.ts` | Extract the installed CLI's TLS profile and build the sidecar with a Go overlay. |
 
 ## Reference versions
 
-The installed agy 1.6.0 binary, the previous 1.5.32 binary and the nine audited 1.5.31 platform binaries yield the [same ClientHello profile](#tls-profile-and-build). Their versions and changelists differ. A live 1.6.0 capture also matches the CCPA headers, endpoints, generation request shape, tool declarations, telemetry framing and 1024-byte gzip threshold below; the generation request did not add fields. Earlier references are listed by SHA-256:
+The audited agy 1.6.0 and 1.5.32 binaries and the nine 1.5.31 platform binaries yield the [same ClientHello profile](#tls-profile-and-build). Their versions and changelists differ. A live 1.6.0 capture also matches the CCPA headers, endpoints, generation request shape, tool declarations, telemetry framing and 1024-byte gzip threshold below; the generation request did not add fields. Earlier references are listed by SHA-256:
 
 | Version | Reference | SHA-256 |
 | --- | --- | --- |
+| 1.6.1 | macOS arm64 identity, cl `1048171266` | `dac8e7543ff4327494157505beac2f0ceb9f4f36c8a2040a7508da451c3c202f` |
 | 1.6.0 | macOS arm64 identity, cl `1046865824` | `9889c696113f356c7e76061a569c38a992d375c55b611a27b4081a3f8ca74a4f` |
 | 1.5.31 | macOS arm64 identity | `e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8` |
 | 1.5.29 | Protocol observations | `73515a20ad4c9902aabf1bb2198099eaf1d9b5d96b700c96d16dbc166a1093a4` |
@@ -49,7 +50,7 @@ If set, `PI_AGY_PATH` selects the only candidate. Otherwise the resolver checks 
 
 The resolver scans 4 MiB chunks with a 1152-byte overlap without executing agy. It looks back up to 1024 bytes from `<SCRIPT<IFRAMERar!` for a newline-terminated, NUL-padded version; agy 1.5.x places the version directly before `\r\x1a ,9F<SCRIPT<IFRAMERar!`, while agy 1.6.0 separates it from the anchor with table data. This anchor excludes earlier decoy versions. Only if the anchor yields no version does the resolver use a standalone semver followed by `\n\0\0`. The changelist comes from `googlefile:/google_src/files/<changelist>/depot/google3` or the diagnostic `changelist <cl> with baseline ...`.
 
-The resolver caches each valid pair by path and `dev:ino:ctimeNs:mtimeNs:size`. If no candidate provides both values, the User-Agent falls back to `1.6.0` and `1046865824`. The fallback does not supply a TLS profile. Building the sidecar still requires a supported agy binary.
+The resolver caches each valid pair by path and `dev:ino:ctimeNs:mtimeNs:size`. If no candidate provides both values, `resolveNativeClientIdentity()` throws before the adapter sends the request. The User-Agent never falls back to a stale version or changelist. Building the sidecar also requires a supported agy binary.
 
 ### Historical 1.5.9 to 1.5.12 differences
 
@@ -120,20 +121,24 @@ Each warmup request and ACL write has a 10-second timeout. A failure does not bl
 
 ### Telemetry
 
-`native-telemetry.ts` posts protobuf batches to `https://play.googleapis.com/log` with `Content-Type: application/octet-stream`. The templates in `native-telemetry-capture.ts` hold the captured startup set (25 events) and generation set (20 events). The materializer emits the runnable startup subset (14 events) and generation subset (17 events); capture-only events tied to print mode, experiment diffs, stale stack traces, captured prompt payloads and synthetic store timings are omitted.
+`native-telemetry.ts` posts protobuf batches to `https://play.googleapis.com/log` with `Content-Type: application/octet-stream`. The fixed 1.5.32 capture templates and their placeholder materializer were removed. Event payloads are now built at runtime from the agy 1.6.1 `JetskiTelemetryExtension` descriptor table (`native-telemetry-schema.ts`); the historical capture stays in the separate `antigravity-agy-audit` repository as a reference artifact only.
 
-The materializer binds dynamic fields to the current execution context instead of replaying captured sample values. Persistent installation IDs are stored per account profile in the agent state directory, host session IDs are mapped to deterministic UUIDv4 wire values, and the actual cascade, trajectory, request, response, session and model values are injected into every event that carries them. Model strings, tier/region metadata, latency fields and epoch timestamps are refreshed; captured response IDs, 32-hex hashes, placeholder UUIDs and model placeholders are removed. Telemetry batches are serialized per runtime so startup precedes generation and in-flight work is cancelled on shutdown or token expiry.
+Startup telemetry records one native `startup_completed` analytics event with the measured `project_resolved_ms` from control warmup and `duration_ms`; numeric `ExtraMetadata` values also carry field 3 (`int_value`). Generation telemetry builds trajectory and state-initialization events once per trajectory (native state fields 3/4 included), then a `time_to_first_token` analytics event, a trajectory step, generator metadata for planner and model with the packed step index, and execution metadata from the actual response ID, request trace ID, model, tier, region, token usage, latency, and stop reason. Trajectory and state-initialization events settle independently, so a split upload delivered before expiry does not suppress the undelivered initialization event. Events that OMP does not trigger are not synthesized. Upload-report `LogEvent` entries use only field 1 (timestamp) and field 6 (source extension), not field 11. The trajectory workspace URI is sent only when explicitly supplied; `process.cwd()` is never synthesized as a workspace path. Persistent installation IDs are stored per account profile in the agent state directory; `(host session ID, account profile)` pairs map to deterministic UUIDv4 wire cascade values. Shared extension fields are emitted in native order (`16, 17, 18, 19, 22, 24, 25, 27`) followed by the payload field, and each event code is the payload field number minus one.
+
+Each runtime owns a Clearcut client with the native state machine: a FIFO queue capped at 100,000 events / 512 MiB, uploads capped at 200 events / 120 MiB, a 5-second loop timer after synchronous flushes, and one bounded final flush on shutdown; shutdown is also bounded when a periodic upload is already in flight or a final upload ignores abort, and concurrent flushes serialize without duplicating a queued batch. Overlapping tokens for the same account, project and trajectory coordinate initialization claims so both initialization events are delivered once without duplicates. HTTP 200 is the only success; 408/429/5xx retain events for later flushes; other non-200 statuses drop and count events. Authentication defers up to three times when a token is unavailable. The client supports a refresh-capable token provider with a three-attempt 401 replay budget; production telemetry supplies the fixed runtime request token and drops a 401 batch without replay because OMP refreshes credentials on the next generation. Each queued batch and upload report remains bound to the caller transport that enqueued it. Final shutdown drains telemetry before the owning transport is closed.
 
 | Batch | `logSource` | Authorization | Payload |
 | --- | --- | --- | --- |
 | CLI events | `2747` | Bearer token | `clientInfo` includes `clientType = 16` and a nested message with the OS, CLI version, and `antigravity-cli`. |
-| Upload report | `2992` | None | `clientInfo` contains only `clientType = 16`. The report gives upload statistics for source `2747`. |
+| Upload report | `2992` | None | `clientInfo` contains only `clientType = 16`. The report batches Clearcut metalogger windows for source `2747`. |
 
-The upload report records the uncompressed batch size in field 20 and the sidecar's actual sent wire-byte count in field 21. The adapter sends an upload report only after the event batch succeeds and never sends one after shutdown or token expiry. Event metadata uses the selected CLI version, host OS and architecture, and the runtime tier and region. In the agy 1.5.32 capture, main event batches of 1024 bytes or more used gzip. The 145-byte upload report stayed uncompressed.
+The metalogger accumulates `num_records_logged`, drops, and upload statistics in 60-second-checked windows partitioned by originating transport, so each upload report stays bound to the transport that produced its events. A window is flushed at 3600 seconds, or at 300 seconds when upload payload bytes exceed 1 MiB, and on shutdown with `is_final` set. Windows carry a Unix-seconds-high-32-bit `logger_id`, incrementing sequence number, source `2747`, start/end times, and nested upload statistics. Fields 20 and 21 both equal the pre-gzip request body size; fields 13/18 record uploaded/removed events, field 15 records logged event count, field 22 records the upload result, and field 24 marks the final upload.
+
+Clearcut uses the fixed agy 1.6.1 threshold of 1024 bytes for authenticated event batches. At or above that size, the sidecar uses the default gzip level without a size cap or a minimum savings check. It never compresses unauthenticated upload reports. Token expiry aborts that runtime's control requests and drops queued telemetry while cancelling in-flight uploads without sending a final report.
 
 ### Request compression
 
-In the agy 1.5.32 capture, both `fetchConfig` responses supplied the 1024-byte threshold for `gzip-request-min-bytes`. The `listExperiments` flags contained the same value. The adapter resolves the minimum size for generation and telemetry batches in this order:
+In the agy 1.5.32 capture, both `fetchConfig` responses supplied the 1024-byte threshold for `gzip-request-min-bytes`. The `listExperiments` flags contained the same value. The adapter resolves the minimum size for generation requests in this order:
 
 1. A nonempty `AGY_GZIP_REQUEST_MIN_BYTES` overrides the server setting. Use a positive decimal integer. Zero, negative, or invalid values disable request compression.
 2. If the variable is unset or empty, the adapter uses the first valid flag in the two `fetchConfig` responses, in request order.
@@ -141,9 +146,9 @@ In the agy 1.5.32 capture, both `fetchConfig` responses supplied the 1024-byte t
 
 The adapter caches the server threshold by bearer token. A server value of zero disables compression without consulting lower-priority flags. Without a positive threshold, the sidecar leaves the body uncompressed.
 
-For both generation and telemetry, the original body must meet the minimum, be at most 128 MiB, and shrink by at least `max(1, floor(originalBytes / 16))` bytes. The sidecar sets `Content-Encoding: gzip` and the compressed `Content-Length`. Compressed generation requests use that length instead of chunked framing. The sidecar skips bodies with an existing content encoding and never compresses control or OAuth requests.
+For generation requests, the original body must meet the minimum, be at most 128 MiB, and shrink by at least `max(1, floor(originalBytes / 16))` bytes. The sidecar sets `Content-Encoding: gzip` and the compressed `Content-Length`. Compressed generation requests use that length instead of chunked framing. The sidecar skips bodies with an existing content encoding and never compresses control or OAuth requests.
 
-If a compressed request receives HTTP 415 without a redirect, the sidecar closes the response body and retries once with the original body. It disables compression for that host until shutdown. A POST-to-GET redirect clears the generated compression state, so a later GET 415 cannot replay the POST.
+If a compressed request receives HTTP 415 without a redirect, the sidecar closes the response body and retries once with the original body. It disables compression for that host across both generation and Clearcut policies until shutdown. A POST-to-GET redirect clears the generated compression state, so a later GET 415 cannot replay the POST.
 
 Craft evidence: the native override string is `ev_7697f2bb8ccfc92ceada40ba53ec6d39066f66066c81431aa70aaab1c900ac4f`; compression and HTTP 415 handling are `ev_28fdbf947e0382394a7d9cb00450046b8f6f3f9bd03c3cf2f22d460ac8a2aa1d` and `ev_b00f411254dcace923d3dd12af2749af72934bd15ec84074bdfcce2d73b1e196`. These are static observations, not a live capture of 1.5.27 request headers.
 
@@ -257,7 +262,7 @@ Craft evidence: the request project and RPC call are `ev_503de34558836af93f6773a
 }
 ```
 
-This illustrates the envelope, not a runnable prompt. Session ID is the signed decimal FNV-1a offset basis from an empty session-source slot. A primary conversation repeats its cascade as root; an explicit parent root is preserved for child conversations. Trajectory IDs, step counters and labels come from OMP's request builder and session context.
+This illustrates the envelope, not a runnable prompt. Session ID is the signed decimal FNV-1a offset basis from an empty session-source slot. Cascades are derived from the host session and account profile, so switching accounts in the same OMP session starts a distinct cascade. A primary conversation repeats its cascade as root; an explicit parent root is preserved for child conversations. Trajectory IDs, step counters, `last_execution_id` and telemetry trajectory/state-initialization tracking are scoped to the account profile and project; account switch resets them, while an in-account token refresh keeps them. Assistant thinking/text/tool signatures and reasoning are bound to an opaque owner stored in the returned assistant message's `providerPayload` (`type: "antigravityReplayOwner"`), derived from the resolved account profile, stored-row `credentialId` when present, access token, and project. History is replayed only when that owner matches the current request's owner; untagged legacy history and messages from another account, token, or project are treated as foreign. Foreign history keeps visible text and applies Gemini's native unsigned-first-call skip sentinel when needed, but omits old signatures and thinking.
 
 The standalone builder sets `requestType: "agent"` before optional payload hooks. Effort selection uses live routed capabilities; its resolved level is serialized as the CCPA enum, including `XHIGH`, rather than the public Gemini API's lowercase spelling.
 
@@ -287,7 +292,7 @@ The low-level codec also supports a JSON path for `parametersJsonSchema`; it is 
 
 For thinking levels `EXTRA_HIGH=5` and `MAX=6`, populated protobuf enums use numbers; `XHIGH=7` retains names. JSON Schema contents and arbitrary JSON function arguments, responses, defaults, and examples are not enum-rewritten.
 
-History replay follows the native message-signature rule: select the first non-thought, non-call part, then the first call, then the first part, without overwriting an existing signature there. Gemini's fallback marker applies only to its first tool call when no call previously had a signature and that first call remains unsigned after message-signature attachment. Disabled thinking emits explicit `includeThoughts: false`; an empty tool list is omitted.
+History replay follows the native message-signature rule: select the first non-thought, non-call part, then the first call, then the first part, without overwriting an existing signature there. When the message's `antigravityReplayOwner` tag is absent or differs from the current request's owner, its thinking content and thinking/text/tool signatures are treated as foreign and omitted before replay; the visible text remains, and Gemini's fallback marker applies only to its first tool call when no call previously had a signature and that first call remains unsigned after message-signature attachment. Disabled thinking emits explicit `includeThoughts: false`; an empty tool list is omitted.
 
 The newer codec supports internal structured tool responses and a custom `ModelInfo.ToolResponseKey`. The current host does not expose the former, and the native CLI roster converter does not populate the latter from the raw roster field. Tool-result `details` remain metadata, not fabricated structured output. Existing `output`/`error` wrappers, call IDs, result grouping, and text/image replay remain in use. ACP lifecycle, unsupported media contracts, native tool executors, and the unused internal `interimResponse` field are not added to this CCPA adapter.
 
