@@ -100,14 +100,13 @@ function codeModeGuidance(
   const worker = direct.get("task")?.name;
   const checklist = direct.get("todo")?.name;
   const shell = direct.get("bash")?.name;
-  const editors = [direct.get("edit"), direct.get("apply_patch"), direct.get("write")]
-    .flatMap((tool) => tool ? [tool.name] : []);
-  if (shell) editors.push(`a write-class ${shell} command`);
+  const editors = [...new Set([direct.get("edit"), direct.get("apply_patch"), direct.get("write")]
+    .flatMap((tool) => tool ? [tool.name] : []))];
   const outer = shell ? ` or outer ${shell} for a mounted command` : "";
   const name = cell.name;
   const lines = [
     "<antigravity-code-mode>",
-    `Use ${name} for ordinary tool calls starting with the first call on the first turn, even for a single read or search. Use await tool["name"](args) with the same tool names and argument schemas as the session catalog. Use those names in both JS and Python. Return only what you need.`,
+    `Use ${name} for ordinary tool calls from the first turn, even a single read or search. Use await tool["name"](args) with advertised schemas. Batch independent reads, filter and compare in the kernel. Keep raw results there for follow-up; print only needed evidence with source locations, including errors, missing results and truncation.`,
     python && js
       ? 'Use language="js" by default for all bridge calls. Use language="py" only when the work needs a Python library, API, or existing Python kernel state.'
       : `Use language="${js ? "js" : "py"}" for bridge calls.`,
@@ -116,7 +115,7 @@ function codeModeGuidance(
     lines.push(
       `In JS ${name}, create a fresh signal per operation and pass it in the second argument. Use AbortController or AbortSignal.any() to cancel unnecessary work. Settle cancelled calls, preserve required evidence and never race mutations.`,
       read
-        ? `JS ${read} returns .text, not .content. Example: print((await tool["${read}"]({path: "README.md", i: "Reading project overview"}, {signal: AbortSignal.timeout(10000)})).text);`
+        ? `JS ${read} returns .text, not .content. Example: const path="README.md:1-8:raw", r=await tool["${read}"]({path,i:"Reading project title"},{signal:AbortSignal.timeout(10000)}); print(path, r.text.match(/^# .+$/m)?.[0] ?? r.text);`
         : 'JS example: await tool["name"](args, {signal: AbortSignal.timeout(10000)})',
     );
   }
@@ -127,10 +126,14 @@ function codeModeGuidance(
       lines.push(`On Windows, finish the Python cell before passing kernel-defined tools to a worker via top-level ${worker} with \`tools\`. A running cell cannot serve those tools.`);
     }
   }
-  const handoff = checklist ? `update the checklist via top-level ${checklist}, then ` : "";
-  const write = editors.length ? editors.join(" or ") : "a write-class tool";
+  const write = editors.length
+    ? `native ${editors.join(" or ")}${shell ? ` or an outer ${shell} write-class tool command` : ""}`
+    : shell ? `an outer ${shell} write-class tool command` : "a write-class tool";
+  const handoff = checklist
+    ? `For Prewalk handoff, update the checklist via top-level ${checklist} if offered. Make the first authorized change via ${write}, then resume ${name}.`
+    : `For Prewalk handoff, make the first authorized change via ${write}, then resume ${name}.`;
   lines.push(
-    `For Prewalk handoff, ${handoff}make the first authorized change at the top level via ${write}. Then resume ${name}.`,
+    handoff,
     `Use top-level calls when the host needs the outer result: human questions, native waits, session changes, attachments and plan or preview decisions (propose, resolve, reject). Use the direct tool when offered${outer}. Never dispatch a decision inside ${name}. Respect turn restrictions (including AutoLearn) even if ${name} is visible. Never bypass a denial.`,
     "</antigravity-code-mode>",
   );

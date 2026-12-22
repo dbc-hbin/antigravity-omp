@@ -66,6 +66,9 @@ test("uses the same aliases for direct and bridge calls without changing user or
   for (const name of ["run_workflow", "top-level invoke_subagent", "update_steps", "run_command", "tool.invoke_subagent", "tool.run_command", 'tool["read_file"]']) {
     expect(text).toContain(name);
   }
+  expect(text).toContain("Use run_workflow for ordinary tool calls from the first turn, even a single read or search. Use await tool[\"name\"](args) with advertised schemas. Batch independent reads, filter and compare in the kernel. Keep raw results there for follow-up; print only needed evidence with source locations, including errors, missing results and truncation.");
+  expect(text).toContain('const path="README.md:1-8:raw", r=await tool["read_file"]({path,i:"Reading project title"},{signal:AbortSignal.timeout(10000)}); print(path, r.text.match(/^# .+$/m)?.[0] ?? r.text);');
+  expect(text).toContain("For Prewalk handoff, update the checklist via top-level update_steps if offered. Make the first authorized change via native edit_file or write_file or an outer run_command write-class tool command, then resume run_workflow.");
   expect(text?.match(/language="\w+"/g)).toEqual(['language="js"', 'language="py"']);
   expect(text).not.toMatch(/\bomp\b/i);
   expect(text).not.toContain("omp-code-mode");
