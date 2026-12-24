@@ -17,10 +17,11 @@
 
 ## Reference versions
 
-The audited agy 1.6.0 and 1.5.32 binaries and the nine 1.5.31 platform binaries yield the [same ClientHello profile](#tls-profile-and-build). Their versions and changelists differ. A live 1.6.0 capture also matches the CCPA headers, endpoints, generation request shape, tool declarations, telemetry framing and 1024-byte gzip threshold below; the generation request did not add fields. Earlier references are listed by SHA-256:
+The audited agy 1.6.4, 1.6.0 and 1.5.32 binaries and the nine 1.5.31 platform binaries yield the [same ClientHello profile](#tls-profile-and-build). Their versions and changelists differ. A live 1.6.4 capture matches the CCPA headers, endpoints, generation request shape, tool declarations, telemetry framing and 1024-byte gzip threshold below; the generation request did not add fields. Back-to-back 1.6.1 and 1.6.4 captures matched on endpoints, headers (User-Agent version and changelist only), the generation key tree, all 15 tool declarations, the model roster and experiment flag sets. Earlier references are listed by SHA-256:
 
 | Version | Reference | SHA-256 |
 | --- | --- | --- |
+| 1.6.4 | macOS arm64 identity, cl `1051926885` | `13582618a5470511c1fdecfb77f725757076785defb807e6803a06413e43f926` |
 | 1.6.1 | macOS arm64 identity, cl `1048171266` | `dac8e7543ff4327494157505beac2f0ceb9f4f36c8a2040a7508da451c3c202f` |
 | 1.6.0 | macOS arm64 identity, cl `1046865824` | `9889c696113f356c7e76061a569c38a992d375c55b611a27b4081a3f8ca74a4f` |
 | 1.5.31 | macOS arm64 identity | `e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8` |
@@ -34,6 +35,14 @@ The audited agy 1.6.0 and 1.5.32 binaries and the nine 1.5.31 platform binaries 
 - The adapter counts `cacheWriteTokensDetails[].tokenCount` as cache writes, not ordinary input. Usage snapshots replace each other within one segment; billed usage adds across continuation segments.
 - `cacheRetention: "none"` sends `request.cacheControl.mode = OFF`. The adapter does not invent a default TTL or mark message parts for caching.
 - Login displays the label and description from the active tier's `quotaAccessOverride` when available. These fields describe quota access; they do not grant it or change project selection.
+
+### 1.6.4 compatibility
+
+- The 1.6.1 to 1.6.4 function diff leaves the CCPA request path unchanged: `ccpa.buildRequest` (8464 bytes), `ccpa.buildFunctionDeclaration` (1664), `ccpa.buildFunctionDeclarations` (448), `ccpa.buildToolConfig` (960), `main.newMetadata` (288), `main.currentClientIdentity` (448), `newCloudCodeTransport` (480), `cloudCodeProxyFunc` (160), `GenerateStream` (1264), `openCCPAContinuationStream` (624), `continuation.sleepForMidStreamRetry` (672), `fetchRetrieveUserQuotaSummary` (1328), `fetchAdminControls` (1264), `WriteTrajectoryACLs` (272), `listExperimentsFlag` (1360), `fetchAvailableModelsFromBAIC` (288) and the telemetry transport and Clearcut clients are normalized-identical.
+- The client identity and headers keep their format: `(*CodeAssistClient).userAgent` delegates to the new `telemetryUserAgent` with the same disable check and `userAgent` builder, and `setHeaders` delegates to `setCommonRequestHeaders`, which still sends `User-Agent`, a conditional `X-Goog-Request-Reason`, and `Content-Type: application/json` for POST only. `ccpahttp.normalizeHTTPError` only inlines `Status.GetMessage`.
+- CCPA response handling changed only internally: `NewResponseStream` derives a default usage identity (`defaultUsageIdentity`) that `receiveLocked` fills into empty response usage fields, `convertThought` adds a guard and a converter flag, and media capabilities add audio MIME types. The adapter reads the CCPA JSON response and does not reproduce these internal response objects.
+- Embedded protobuf descriptors: `v1internal/{prediction_service,cloudcode,onboarding}.proto` and `businessaicode/v1main/prediction_service.proto` are identical. `model_configs.proto` adds optional `ModelDetails.supports_kv_blocks` (field 49, additive). `master/content.proto`, `master/tool.proto`, `v1beta1/tool.proto` and `master/prediction_service.proto` change only an eligibility option value, and `gca/aicode/v1main/prediction_service.proto` only v1alpha annotations. `remote_agent_proxy.proto` adds remote-agent messages the CCPA adapter does not use. `clientanalytics.proto` keeps identical fields and enums (`RetainImports` removed, option and packed representation only), and `clearcut_go_client_telemetry.proto` is identical.
+- The `JetskiTelemetryExtension` payload field table used by `native-telemetry-schema.ts` is unchanged. 1.6.4 adds optional fields to `CortexMetrics` (21 `root_conversation_id`, 22 `is_battle_mode_fork`), `codeium_common.ModelFeatures` (33 `supports_kv_blocks`, 34 `supports_media_generation`) and `TextBlock` (6 `display_group`) that the adapter does not emit. Telemetry framing, the 1024-byte gzip threshold and upload reports are unchanged; the new client-side redaction helpers do not alter the events built here.
 
 ### Client identification
 
@@ -184,7 +193,7 @@ A logical generation retains its originating transport lifetime across discovery
 
 `native-tls-profile/profile.py` derives the ClientHello profile without executing agy. It supports thin Mach-O, PIE and static ELF64, and PE32+ on arm64 and amd64. The ELF reader handles relative relocations, including Android APS2 packed relocations. The extractor checks the supported ciphers, groups, key shares, signatures, versions, extension order, ECH GREASE parameters, and ALPN. These are semantic checks, not version-pinned function hashes. Unsupported layouts or values stop the build rather than reusing an old profile.
 
-The installed macOS arm64 agy 1.5.32 binary, changelist `1045645575`, yielded the same TLS profile as the audited agy 1.5.31 artifacts, changelist `1044443475`. The 1.5.31 comparison covered `darwin_arm64`, `darwin_amd64`, `linux_arm64`, `linux_arm64_musl`, `linux_amd64`, `linux_amd64_musl`, `windows_arm64`, `windows_amd64`, and `android_arm64`.
+The installed macOS arm64 agy 1.5.32 binary, changelist `1045645575`, yielded the same TLS profile as the audited agy 1.5.31 artifacts, changelist `1044443475`. The audited agy 1.6.4 binary, changelist `1051926885`, yields the same profile as well. The 1.5.31 comparison covered `darwin_arm64`, `darwin_amd64`, `linux_arm64`, `linux_arm64_musl`, `linux_amd64`, `linux_amd64_musl`, `windows_arm64`, `windows_amd64`, and `android_arm64`.
 
 | ClientHello field | Observed profile |
 | --- | --- |
@@ -198,7 +207,7 @@ The installed macOS arm64 agy 1.5.32 binary, changelist `1045645575`, yielded th
 
 The extractor checks for `h2` and `http/1.1` in `net/http.adjustNextProtos.func1` and requires `stripHTTP2NextProto`. It uses Go's protocol order, not the comparison order in the predicate. `generate.py` overlays `native-http/profile_alpn.go` with both [ALPN offers](#protocols-and-headers). The rest of the profile is the same for both. It also overlays `crypto/tls/handshake_client.go` to set the ClientHello fields and use Go's ECH helpers for GREASE. The build leaves GOROOT unchanged.
 
-`build-native-http.ts` reads the selected agy binary's Go build version and uses a cached matching toolchain when available; otherwise it falls back to Go 1.27.5 with `GOEXPERIMENT=boringcrypto` and reports the fallback in verbose builds. Linux builds require a C compiler and `CGO_ENABLED=1` to compile the BoringCrypto backend. macOS and Windows builds use `CGO_ENABLED=0` and Go's standard crypto implementation. The audited agy 1.5.31 binary reported Google's internal `go1.28-20261211-RC00`. The sidecar uses public Go for the rest of TLS and for HTTP/2, so matching ClientHello fields does not imply identical TLS records or HTTP/2 frames; `transport.test.ts` additionally captures the sidecar's raw HTTP/1.1 headers and HTTP/2 frames.
+`build-native-http.ts` reads the selected agy binary's Go build version and uses a cached matching toolchain when available; otherwise it falls back to Go 1.27.5 with `GOEXPERIMENT=boringcrypto` and reports the fallback in verbose builds. Linux builds require a C compiler and `CGO_ENABLED=1` to compile the BoringCrypto backend. macOS and Windows builds use `CGO_ENABLED=0` and Go's standard crypto implementation. The audited agy 1.5.31 binary reported Google's internal `go1.28-20261211-RC00`, and the audited 1.6.4 binary reports `go1.28-20261220-RC00` and builds with the Go 1.27.5 fallback here. The sidecar uses public Go for the rest of TLS and for HTTP/2, so matching ClientHello fields does not imply identical TLS records or HTTP/2 frames; `transport.test.ts` additionally captures the sidecar's raw HTTP/1.1 headers and HTTP/2 frames.
 
 On first use, the sidecar builds in the platform cache directory, under `~/Library/Caches/antigravity-omp/native-bridge` on macOS. Concurrent callers share a matching build. The cache manifest records the agy path, real path, device, inode, timestamps, and size. Replacing agy triggers extraction. If the extracted profile and build inputs match, the build reuses the cached sidecar. A change during extraction aborts the build.
 
